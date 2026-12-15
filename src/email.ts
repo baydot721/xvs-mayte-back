@@ -191,7 +191,6 @@ function emailLayout(input: {
         <p style="margin:22px 0 0;text-align:center;font-size:11px;color:#8a8177;font-family:Arial,sans-serif;">Aviso automático de la invitación de XV años de Mayte.</p>
       </div>
     </div>
-  </main>
   <div style="display:none;max-height:0;overflow:hidden;">${escapeHtml(input.preheader)}</div>
   </body>
 </html>`;

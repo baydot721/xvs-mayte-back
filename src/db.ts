@@ -58,6 +58,7 @@ export function ensureSchema(): Promise<void> {
           rol TEXT NOT NULL CHECK (rol IN ('owner', 'familia')),
           password_hash TEXT NOT NULL,
           activo INTEGER NOT NULL DEFAULT 1,
+          token_version INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL
         )
@@ -74,6 +75,12 @@ export function ensureSchema(): Promise<void> {
           created_at TEXT NOT NULL
         )
       `);
+      // Migración para bases existentes creadas antes de token_version
+      try {
+        await db.execute("ALTER TABLE usuarios ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0");
+      } catch {
+        /* la columna ya existe */
+      }
       await db.execute(
         `CREATE INDEX IF NOT EXISTS idx_eventos_invitado ON eventos(invitado_id)`,
       );

@@ -34,6 +34,7 @@ import {
   ensureBootstrapOwner,
   getUserById,
   getUserByUsuario,
+  hashPassword,
   listUsers,
   toSafeUser,
   updateUser,
@@ -50,8 +51,22 @@ import {
 
 export const app = express();
 
-app.set("trust proxy", 1);
+const isProduction = process.env.NODE_ENV === "production";
+// Detrás de Vercel/Proxy se requiere confiar en 1 proxy para leer IP real.
+// En local (sin proxy) se desactiva para evitar que un cliente falsifique X-Forwarded-For.
+const trustProxyEnv = process.env.TRUST_PROXY?.trim();
+if (trustProxyEnv === undefined || trustProxyEnv === "") {
+  app.set("trust proxy", isProduction ? 1 : false);
+} else if (trustProxyEnv === "false" || trustProxyEnv === "0") {
+  app.set("trust proxy", false);
+} else if (/^\d+$/.test(trustProxyEnv)) {
+  app.set("trust proxy", Number(trustProxyEnv));
+} else {
+  app.set("trust proxy", trustProxyEnv);
+}
 app.disable("x-powered-by");
+// Importación CSV puede ser más grande; el resto de endpoints queda limitado a 16 KB
+app.use("/api/admin/importar", express.json({ limit: "2mb" }));
 app.use(express.json({ limit: "16kb" }));
 app.use(cookieParser());
 
@@ -59,11 +74,11 @@ const explicitOrigins = (process.env.CORS_ORIGINS ?? "")
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
-const isProduction = process.env.NODE_ENV === "production";
 
 function isOriginAllowed(origin: string | undefined): boolean {
   if (!origin) return true;
-  if (explicitOrigins.includes("*") || explicitOrigins.includes(origin)) return true;
+  if (explicitOrigins.includes(origin)) return true;
+  if (explicitOrigins.includes("*") && !isProduction) return true;
   if (isProduction) return false;
   return /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})(:\d+)?$/.test(
     origin,
@@ -79,15 +94,98 @@ app.use(
   }),
 );
 
+// Protección CSRF adicional para peticiones que usan cookie de sesión:
+// si el navegador envía Origin, debe ser el mismo sitio o un origen permitido.
+function getRequestHost(req: Request): string {
+  const forwarded = req.headers["x-forwarded-host"];
+  const raw = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  return (raw?.split(",")[0]?.trim() || req.headers.host || "").toLowerCase();
+}
+app.use((req, res, next) => {
+  if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") {
+    next();
+    return;
+  }
+  // Solo aplica a rutas con sesión (admin/auth); los endpoints públicos de invitados no usan cookies.
+  if (!req.path.startsWith("/api/admin/") && !req.path.startsWith("/api/auth/")) {
+    next();
+    return;
+  }
+  const originHeader = req.headers.origin;
+  if (!originHeader) {
+    next();
+    return;
+  }
+  if (originHeader === "null") {
+    res.status(403).json({ error: "Origen no permitido." });
+    return;
+  }
+  let originUrl: URL;
+  try {
+    originUrl = new URL(originHeader);
+  } catch {
+    res.status(403).json({ error: "Origen no permitido." });
+    return;
+  }
+  const sameHost = originUrl.host.toLowerCase() === getRequestHost(req);
+  if (sameHost || isOriginAllowed(originHeader)) {
+    next();
+    return;
+  }
+  res.status(403).json({ error: "Origen no permitido." });
+});
+
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+  res.setHeader("Cross-Origin-Resource-Policy", "same-site");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
   res.setHeader("Cache-Control", "no-store");
+  if (isProduction) {
+    res.setHeader("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload");
+  }
   if (req.path.startsWith("/api")) {
     res.setHeader("Pragma", "no-cache");
   }
   next();
 });
+
+// Rate limit simple en memoria para endpoints públicos
+type RateEntry = { count: number; resetAt: number };
+const rateBuckets = new Map<string, RateEntry>();
+let lastRatePrune = Date.now();
+function pruneRateBuckets(now: number): void {
+  if (now - lastRatePrune < 60_000 && rateBuckets.size < 5000) return;
+  lastRatePrune = now;
+  for (const [key, entry] of rateBuckets) {
+    if (entry.resetAt < now) rateBuckets.delete(key);
+  }
+  if (rateBuckets.size > 10_000) rateBuckets.clear();
+}
+function rateLimit(opts: { windowMs: number; max: number; name: string }) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const key = `${opts.name}:${getClientIp(req)}`;
+    const now = Date.now();
+    pruneRateBuckets(now);
+    const entry = rateBuckets.get(key);
+    if (!entry || entry.resetAt < now) {
+      rateBuckets.set(key, { count: 1, resetAt: now + opts.windowMs });
+      next();
+      return;
+    }
+    if (entry.count >= opts.max) {
+      res.status(429).json({ error: "Demasiadas solicitudes. Intenta de nuevo en unos minutos." });
+      return;
+    }
+    entry.count += 1;
+    next();
+  };
+}
+const invitationLimiter = rateLimit({ windowMs: 60_000, max: 120, name: "inv" });
+const eventsLimiter = rateLimit({ windowMs: 60_000, max: 60, name: "evt" });
+const rsvpLimiter = rateLimit({ windowMs: 60_000, max: 20, name: "rsvp" });
 
 let initPromise: Promise<void> | null = null;
 app.use(async (_req, _res, next) => {
@@ -109,6 +207,9 @@ app.use(async (_req, _res, next) => {
 });
 
 // ---------- Utilidades ----------
+// Hash señuelo para que el login tarde lo mismo exista o no el usuario
+const DUMMY_PASSWORD_HASH = hashPassword(crypto.randomBytes(16).toString("hex"));
+
 const nombreSchema = z
   .string()
   .trim()
@@ -168,7 +269,44 @@ const guestEventSchema = z.object({
 });
 
 const baseUrlSchema = z.object({
-  baseUrl: z.string().trim().max(300).default(""),
+  baseUrl: z
+    .string()
+    .trim()
+    .max(300)
+    .default("")
+    .transform((value, ctx) => {
+      if (!value) return "";
+      let url: URL;
+      try {
+        url = new URL(value);
+      } catch {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: "La URL base no es válida" });
+        return z.NEVER;
+      }
+      if (url.protocol !== "https:" && url.protocol !== "http:") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "La URL base debe comenzar con https:// o http://",
+        });
+        return z.NEVER;
+      }
+      if (url.username || url.password) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "La URL base no puede incluir usuario ni contraseña",
+        });
+        return z.NEVER;
+      }
+      const path = url.pathname.replace(/\/+$/, "");
+      if (path && path !== "") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "La URL base debe ser solo el dominio (sin ruta)",
+        });
+        return z.NEVER;
+      }
+      return url.origin;
+    }),
 });
 
 const createUserSchema = z.object({
@@ -180,7 +318,7 @@ const createUserSchema = z.object({
     .regex(/^[a-zA-Z0-9._-]+$/, "El usuario solo puede tener letras, números, punto, guion y guion bajo"),
   nombre: z.string().trim().min(1, "El nombre es obligatorio").max(80, "Nombre demasiado largo"),
   rol: z.enum(["owner", "familia"]),
-  password: z.string().min(6, "La contraseña debe tener al menos 6 caracteres").max(100),
+  password: z.string().min(8, "La contraseña debe tener al menos 8 caracteres").max(100),
 });
 
 const updateUserSchema = z
@@ -188,7 +326,7 @@ const updateUserSchema = z
     nombre: z.string().trim().min(1).max(80).optional(),
     rol: z.enum(["owner", "familia"]).optional(),
     activo: z.boolean().optional(),
-    password: z.string().min(6, "La contraseña debe tener al menos 6 caracteres").max(100).optional(),
+    password: z.string().min(8, "La contraseña debe tener al menos 8 caracteres").max(100).optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {
     message: "No hay cambios para guardar",
@@ -212,7 +350,11 @@ async function findAdminGuest(id: string): Promise<AdminGuest | null> {
 }
 
 function csvEscape(value: string | number | null | undefined): string {
-  const str = value === null || value === undefined ? "" : String(value);
+  let str = value === null || value === undefined ? "" : String(value);
+  // Evita inyección de fórmulas al abrir el CSV en Excel/Sheets
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\n\r]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -246,7 +388,8 @@ app.post("/api/auth/login", loginRateLimit, async (req, res, next) => {
     }
     const { usuario, password } = parsed.data;
     const user = await getUserByUsuario(usuario);
-    if (!user || !user.activo || !verifyPassword(password, user.password_hash)) {
+    const passwordOk = verifyPassword(password, user?.password_hash ?? DUMMY_PASSWORD_HASH);
+    if (!user || !user.activo || !passwordOk) {
       res.status(401).json({ error: "Usuario o contraseña incorrectos" });
       return;
     }
@@ -256,6 +399,7 @@ app.post("/api/auth/login", loginRateLimit, async (req, res, next) => {
       usuario: user.usuario,
       nombre: user.nombre,
       rol: user.rol,
+      tokenVersion: user.token_version,
     });
     setAdminCookie(res, token);
     res.json({
@@ -288,7 +432,7 @@ app.get("/api/auth/me", async (req, res, next) => {
 });
 
 // ---------- API pública (invitado) ----------
-app.get("/api/invitados/:token", async (req, res, next) => {
+app.get("/api/invitados/:token", invitationLimiter, async (req, res, next) => {
   try {
     const token = String(req.params.token ?? "").trim();
     if (!token || token.length > 100) {
@@ -315,20 +459,14 @@ app.get("/api/invitados/:token", async (req, res, next) => {
     res.json({
       nombre: guest.nombre,
       pases: guest.pases,
-      confirmacion: confirmation
-        ? {
-            asistentes: confirmation.asistentes,
-            mensaje: confirmation.mensaje,
-            actualizadoEn: confirmation.updated_at,
-          }
-        : null,
+      confirmacion: confirmation ? { asistentes: confirmation.asistentes } : null,
     });
   } catch (error) {
     next(error);
   }
 });
 
-app.post("/api/invitados/:token/eventos", async (req, res, next) => {
+app.post("/api/invitados/:token/eventos", eventsLimiter, async (req, res, next) => {
   try {
     const token = String(req.params.token ?? "").trim();
     if (!token || token.length > 100) {
@@ -359,7 +497,7 @@ app.post("/api/invitados/:token/eventos", async (req, res, next) => {
   }
 });
 
-app.post("/api/confirmaciones", async (req, res, next) => {
+app.post("/api/confirmaciones", rsvpLimiter, async (req, res, next) => {
   try {
     const parsed = rsvpSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -723,10 +861,14 @@ app.post("/api/cron/sincronizar-hoja", async (req, res, next) => {
   try {
     const secret = process.env.CRON_SECRET?.trim();
     const auth = req.headers.authorization || "";
-    const provided =
-      (auth.startsWith("Bearer ") ? auth.slice(7).trim() : "") ||
-      String(req.query.secret ?? "").trim();
-    if (!secret || provided !== secret) {
+    const provided = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    const providedBuf = Buffer.from(provided);
+    const secretBuf = Buffer.from(secret || "");
+    const ok =
+      Boolean(secret) &&
+      providedBuf.length === secretBuf.length &&
+      crypto.timingSafeEqual(providedBuf, secretBuf);
+    if (!ok) {
       res.status(401).json({ error: "No autorizado" });
       return;
     }
@@ -844,7 +986,16 @@ app.use("/api", (_req, res) => {
 });
 
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  console.error("API error:", error);
   if (res.headersSent) return;
+  const err = error as { type?: string; status?: number; message?: string };
+  if (err?.type === "entity.too.large") {
+    res.status(413).json({ error: "El contenido enviado es demasiado grande." });
+    return;
+  }
+  if (err?.type === "entity.parse.failed" || error instanceof SyntaxError) {
+    res.status(400).json({ error: "JSON inválido." });
+    return;
+  }
+  console.error("API error:", error);
   res.status(500).json({ error: "Error interno del servidor" });
 });

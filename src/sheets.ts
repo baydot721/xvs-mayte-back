@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
+import net from "node:net";
 import { db, getAllGuestsForAdmin, getSetting, setSetting, type AdminGuest } from "./db.js";
 
 export interface SyncError {
@@ -36,8 +38,14 @@ function normalizeText(value: string): string {
     .trim();
 }
 
+const ALLOWED_SHEET_HOSTS = new Set(["docs.google.com", "docs.googleusercontent.com"]);
+
+function isAllowedSheetHost(hostname: string): boolean {
+  return ALLOWED_SHEET_HOSTS.has(hostname.toLowerCase());
+}
+
 function isPrivateHostname(hostname: string): boolean {
-  const host = hostname.toLowerCase();
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (
     host === "localhost" ||
     host === "0.0.0.0" ||
@@ -69,6 +77,9 @@ export function normalizeSheetUrl(input: string): string {
   if (isPrivateHostname(url.hostname)) {
     throw new Error("La URL no puede apuntar a una dirección local o privada");
   }
+  if (!isAllowedSheetHost(url.hostname)) {
+    throw new Error("Solo se permiten enlaces de Google Sheets (docs.google.com)");
+  }
 
   if (url.hostname.toLowerCase() === "docs.google.com" && url.pathname.includes("/spreadsheets/d/")) {
     // Enlaces gviz ya devuelven CSV; se dejan tal cual
@@ -97,29 +108,106 @@ export function normalizeSheetUrl(input: string): string {
   return url.toString();
 }
 
+function isPrivateIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    return (
+      /^127\./.test(ip) ||
+      /^10\./.test(ip) ||
+      /^0\./.test(ip) ||
+      /^169\.254\./.test(ip) ||
+      /^192\.168\./.test(ip) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ||
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip) ||
+      /^(22[4-9]|23\d|24\d|25[0-5])\./.test(ip)
+    );
+  }
+  if (net.isIPv6(ip)) {
+    const lower = ip.toLowerCase();
+    if (lower === "::1" || lower === "::") return true;
+    if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // unique local
+    if (/^fe[89ab]/.test(lower)) return true; // link-local
+    const v4 = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (v4?.[1]) return isPrivateIp(v4[1]);
+    return false;
+  }
+  return true;
+}
+
+async function assertSafeSheetUrl(inputUrl: string): Promise<URL> {
+  const normalized = normalizeSheetUrl(inputUrl);
+  const url = new URL(normalized);
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error("Solo se permiten enlaces http(s)");
+  }
+  if (isPrivateHostname(url.hostname)) {
+    throw new Error("La URL no puede apuntar a una dirección local o privada");
+  }
+  if (!isAllowedSheetHost(url.hostname)) {
+    throw new Error("Solo se permiten enlaces de Google Sheets (docs.google.com)");
+  }
+  if (net.isIP(url.hostname)) {
+    if (isPrivateIp(url.hostname)) {
+      throw new Error("La URL no puede apuntar a una dirección local o privada");
+    }
+    return url;
+  }
+  let addresses: Array<{ address: string; family: number }>;
+  try {
+    addresses = await dns.lookup(url.hostname, { all: true, verbatim: true });
+  } catch {
+    throw new Error("No se pudo resolver el dominio de la hoja");
+  }
+  if (addresses.length === 0 || addresses.some((a) => isPrivateIp(a.address))) {
+    throw new Error("La URL no puede apuntar a una dirección local o privada");
+  }
+  return url;
+}
+
 export async function fetchSheetText(inputUrl: string): Promise<string> {
-  const url = normalizeSheetUrl(inputUrl);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15_000);
-  let response: Response;
+  let response: Response | null = null;
   try {
-    response = await fetch(url, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        Accept: "text/csv,text/plain;q=0.9,*/*;q=0.5",
-        "User-Agent": "XV-Mayte-Invitaciones/1.0",
-      },
-    });
+    let currentUrl = inputUrl;
+    for (let hop = 0; hop < 4; hop += 1) {
+      const url = await assertSafeSheetUrl(currentUrl);
+      response = await fetch(url, {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          Accept: "text/csv,text/plain;q=0.9,*/*;q=0.5",
+          "User-Agent": "XV-Mayte-Invitaciones/1.0",
+        },
+      });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        if (!location) break;
+        if (hop === 3) throw new Error("Demasiadas redirecciones al descargar la hoja");
+        const next = new URL(location, url);
+        if (next.protocol !== "https:" && next.protocol !== "http:") {
+          throw new Error("Redirección no permitida");
+        }
+        currentUrl = next.toString();
+        continue;
+      }
+      break;
+    }
   } catch (error) {
     clearTimeout(timeout);
     if (error instanceof Error && error.name === "AbortError") {
       throw new Error("La hoja tardó demasiado en responder (timeout)");
     }
+    if (
+      error instanceof Error &&
+      /privada|resolver|redirección|permiten|inválida|vacía|Google Sheets/i.test(error.message)
+    ) {
+      throw error;
+    }
     throw new Error("No se pudo descargar la hoja. Revisa que el enlace sea público y válido.");
   }
   clearTimeout(timeout);
+  if (!response) throw new Error("No se pudo descargar la hoja");
   if (!response.ok) {
     throw new Error(
       `No se pudo descargar la hoja (HTTP ${response.status}). Verifica que esté compartida como “Cualquiera con el enlace puede ver”.`,

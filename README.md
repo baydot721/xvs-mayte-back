@@ -71,7 +71,7 @@ https://<tu-frontend>/jardin-de-mariposas?invitacion=<token>
 - `POST /api/admin/invitados/:id/regenerar-token`
 - `GET /api/admin/export.csv`
 - `GET /api/admin/hoja` / `PUT /api/admin/hoja` → configurar URL pública de la hoja
-- `POST /api/admin/hoja/sincronizar` → importar/actualizar invitados desde Google Sheets/CSV público
+- `POST /api/admin/hoja/sincronizar` → importar/actualizar invitados desde una hoja pública de Google Sheets (`docs.google.com`)
 - `POST /api/admin/importar` → `{ csv }` (CSV/TSV pegado o subido)
 - `POST /api/admin/enviar-resumen` → envía por correo el resumen actual de confirmaciones y pendientes
 - `GET /api/admin/actividad?invitadoId=&tipo=&buscar=&limite=` → bitácora de eventos y resumen por invitado
@@ -106,3 +106,27 @@ Columnas reconocidas (primera fila con encabezados): `nombre`, `pases` (también
 2. Crea una base en Turso y configura `DATABASE_URL`, `DATABASE_AUTH_TOKEN`, `ADMIN_USER`, `ADMIN_PASSWORD`, `JWT_SECRET`, `NOTIFY_EMAILS`, `FRONTEND_URL` y el proveedor de correo (`RESEND_API_KEY` o SMTP).
 3. Configura `CORS_ORIGINS` con el dominio del frontend si no usas rewrite.
 4. Opcional: configura un Cron de Vercel que llame a `POST /api/cron/sincronizar-hoja` con `Authorization: Bearer <CRON_SECRET>` para mantener la hoja sincronizada automáticamente.
+
+## Seguridad
+
+Medidas implementadas:
+
+- **Contraseñas** con `scrypt` + sal aleatoria (comparación en tiempo constante) y mínimo 8 caracteres.
+- **Sesiones** con JWT `HS256` en cookie `httpOnly`, `SameSite=Lax`, `Secure` en producción. El token incluye `token_version`: cambiar contraseña, rol o desactivar al usuario invalida sus sesiones al instante.
+- **Autorización por rol** en cada endpoint (`requireAuth` / `requireOwner`) revalidando al usuario contra la base, no solo el JWT.
+- **CSRF:** validación de `Origin` en peticiones mutantes de `/api/admin/*` y `/api/auth/*` + `SameSite=Lax`.
+- **Fuerza bruta / abuso:** rate limit en login (15 intentos / 15 min por IP), invitaciones, eventos y RSVP; el login tarda lo mismo exista o no el usuario.
+- **Cabeceras:** `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Content-Security-Policy`, `Permissions-Policy`, `Cache-Control: no-store` y HSTS en producción. `x-powered-by` desactivado.
+- **SSRF:** la sincronización con Google Sheets solo acepta `docs.google.com` / `docs.googleusercontent.com`, valida cada redirección y bloquea IPs privadas/internal.
+- **XSS / inyección:** consultas SQL parametrizadas, validación con Zod, escape de HTML en correos y panel, y escape de fórmulas al exportar CSV (Excel/Sheets).
+- **Tokens de invitados** de 96 bits aleatorios (`base64url`); la API pública solo devuelve nombre, pases y número de asistentes (no mensajes ni datos de otros invitados).
+- **Secretos** solo por variables de entorno (`.env` ignorado por git); el servidor no arranca en producción sin `JWT_SECRET` ni `ADMIN_PASSWORD`.
+- **Frontend:** CSP estricta sin scripts inline (`vercel.json`), `robots.txt` con `Disallow: /`.
+
+Recomendaciones al desplegar:
+
+- Usa contraseñas largas y únicas para `ADMIN_USER`/`ADMIN_PASSWORD`, y un `JWT_SECRET` aleatorio de al menos 32 bytes (por ejemplo `openssl rand -base64 48`).
+- Define `CRON_SECRET` si usas el cron de sincronización y mándalo solo en `Authorization: Bearer`.
+- Mantén `NODE_ENV=production` en Vercel y sirve todo por HTTPS.
+- Prefiere el **rewrite same-origin** de Vercel (frontend `/api/*` → backend) para que la cookie de sesión sea de primera parte; si llamas directo al backend, define `CORS_ORIGINS` con el dominio exacto del frontend.
+- En Vercel, el frontend debe tener el proyecto backend como rewrite o `PUBLIC_API_URL` apuntando a la API.

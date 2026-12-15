@@ -32,11 +32,17 @@ function getSecret(): string {
   return secret;
 }
 
-export function signAuthToken(user: AuthUser): string {
+export function signAuthToken(user: AuthUser & { tokenVersion: number }): string {
   return jwt.sign(
-    { sub: user.id, usuario: user.usuario, nombre: user.nombre, rol: user.rol },
+    {
+      sub: user.id,
+      usuario: user.usuario,
+      nombre: user.nombre,
+      rol: user.rol,
+      tv: user.tokenVersion,
+    },
     getSecret(),
-    { expiresIn: TOKEN_TTL },
+    { expiresIn: TOKEN_TTL, algorithm: "HS256" },
   );
 }
 
@@ -76,13 +82,14 @@ export async function getAuthUserFromRequest(req: Request): Promise<AuthUser | n
   if (!token) return null;
   let payload: jwt.JwtPayload | string;
   try {
-    payload = jwt.verify(token, getSecret());
+    payload = jwt.verify(token, getSecret(), { algorithms: ["HS256"] });
   } catch {
     return null;
   }
   if (typeof payload === "string" || typeof payload.sub !== "string") return null;
   const user = await getUserById(payload.sub);
   if (!user || !user.activo) return null;
+  if (typeof payload.tv !== "number" || payload.tv !== user.token_version) return null;
   return { id: user.id, usuario: user.usuario, nombre: user.nombre, rol: user.rol };
 }
 
@@ -127,11 +134,7 @@ export async function requireOwner(
 }
 
 export function getClientIp(req: Request): string {
-  return (
-    (req.headers["x-forwarded-for"] as string | undefined)?.split(",")[0]?.trim() ||
-    req.ip ||
-    "desconocida"
-  );
+  return req.ip || "desconocida";
 }
 
 export function getUserAgent(req: Request): string {
@@ -148,6 +151,12 @@ export function resetLoginRateLimit(req: Request): void {
 export function loginRateLimit(req: Request, res: Response, next: NextFunction): void {
   const ip = getClientIp(req);
   const now = Date.now();
+  if (loginAttempts.size > 5000) {
+    for (const [key, item] of loginAttempts) {
+      if (item.resetAt < now) loginAttempts.delete(key);
+    }
+    if (loginAttempts.size > 10000) loginAttempts.clear();
+  }
   const entry = loginAttempts.get(ip);
   if (!entry || entry.resetAt < now) {
     loginAttempts.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });

@@ -15,6 +15,7 @@ export interface SafeUser {
 
 export interface UserWithHash extends SafeUser {
   password_hash: string;
+  token_version: number;
 }
 
 export function hashPassword(password: string): string {
@@ -47,11 +48,17 @@ function mapUser(row: Record<string, unknown>): UserWithHash {
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     password_hash: String(row.password_hash),
+    token_version: Number(row.token_version ?? 0),
   };
 }
 
-export function toSafeUser(user: UserWithHash): SafeUser {
-  const { password_hash: _hash, ...safe } = user;
+export function toSafeUser(user: UserWithHash | SafeUser): SafeUser {
+  const u = user as UserWithHash;
+  const {
+    password_hash: _hash,
+    token_version: _tv,
+    ...safe
+  } = u;
   return safe;
 }
 
@@ -120,9 +127,16 @@ export async function updateUser(
   const passwordHash = input.password
     ? hashPassword(input.password)
     : existing.password_hash;
+  const invalidateSessions =
+    Boolean(input.password) ||
+    rol !== existing.rol ||
+    (input.activo !== undefined && !input.activo);
+  const tokenVersion = invalidateSessions
+    ? existing.token_version + 1
+    : existing.token_version;
   await db.execute({
-    sql: "UPDATE usuarios SET nombre = ?, rol = ?, activo = ?, password_hash = ?, updated_at = ? WHERE id = ?",
-    args: [nombre, rol, activo ? 1 : 0, passwordHash, now, id],
+    sql: "UPDATE usuarios SET nombre = ?, rol = ?, activo = ?, password_hash = ?, token_version = ?, updated_at = ? WHERE id = ?",
+    args: [nombre, rol, activo ? 1 : 0, passwordHash, tokenVersion, now, id],
   });
   const updated = await getUserById(id);
   return updated ? toSafeUser(updated) : null;
