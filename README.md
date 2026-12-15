@@ -1,0 +1,82 @@
+# Backend XV Mayte — Invitados, confirmaciones, correo y Google Sheets
+
+API en **Node + TypeScript + Express** con base de datos **libSQL/SQLite** (archivo local en desarrollo, [Turso](https://turso.tech) en producción).
+
+## Comandos
+
+```bash
+npm install
+cp .env.example .env   # ajusta credenciales, JWT_SECRET y correo
+npm run dev            # http://localhost:3001
+npm run build          # compila TypeScript
+```
+
+En local usa `DATABASE_URL=file:./data/invitados.db`; la base y las tablas se crean automáticamente.
+
+## Variables de entorno
+
+| Variable | Descripción |
+|---|---|
+| `PORT` | Puerto local (3001) |
+| `DATABASE_URL` | `file:./data/invitados.db` o `libsql://<db>.turso.io` |
+| `DATABASE_AUTH_TOKEN` | Token de Turso en producción |
+| `ADMIN_USER` / `ADMIN_PASSWORD` | Credenciales del panel `/admin` (cámbialas en producción) |
+| `JWT_SECRET` | Secreto largo y aleatorio para firmar la sesión |
+| `CORS_ORIGINS` | Dominios del frontend separados por coma (si no usas rewrite) |
+| `NOTIFY_EMAILS` | Correos que reciben avisos de confirmación (separados por coma) |
+| `FRONTEND_URL` | URL del frontend para el botón “Ver panel” en los correos |
+| `RESEND_API_KEY` / `MAIL_FROM` | Envío por Resend (recomendado en Vercel) |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS` | Alternativa SMTP con nodemailer |
+| `INVITADOS_SHEET_URL` | Opcional: URL pública inicial de Google Sheets/CSV (también se configura desde `/admin`) |
+| `CRON_SECRET` | Opcional: protege `POST /api/cron/sincronizar-hoja` para sincronización programada |
+
+Si no hay proveedor de correo configurado (`RESEND_API_KEY` o `SMTP_HOST`), los correos se imprimen en la consola del servidor como respaldo de desarrollo.
+
+## Enlaces de invitado
+
+```
+https://<tu-frontend>/jardin-de-mariposas?invitacion=<token>
+```
+
+- El `token` es único, aleatorio y **no cambia** al editar nombre, pases o estado.
+- El backend valida el token en cada consulta y en cada confirmación; el invitado no puede alterar su nombre ni su número de pases desde la URL.
+- “Regenerar enlace” invalida el token anterior y genera uno nuevo.
+
+## Endpoints
+
+### Públicos
+- `GET /api/health`
+- `GET /api/invitados/:token` → `{ nombre, pases, confirmacion }`
+- `POST /api/confirmaciones` → `{ token, asistentes, mensaje? }` (upsert; `0 ≤ asistentes ≤ pases`; envía correo de aviso)
+
+### Admin (cookie `xv_admin` o `Authorization: Bearer <jwt>`)
+- `POST /api/auth/login` / `POST /api/auth/logout` / `GET /api/auth/me`
+- `GET /api/admin/invitados?buscar=&estado=` → lista + estadísticas
+- `POST /api/admin/invitados` → `{ nombre, pases }`
+- `PATCH /api/admin/invitados/:id` → `{ nombre?, pases?, activo? }` (token fijo)
+- `POST /api/admin/invitados/:id/regenerar-token`
+- `DELETE /api/admin/invitados/:id`
+- `GET /api/admin/export.csv`
+- `GET /api/admin/hoja` / `PUT /api/admin/hoja` → configurar URL pública de la hoja
+- `POST /api/admin/hoja/sincronizar` → importar/actualizar invitados desde Google Sheets/CSV público
+- `POST /api/admin/importar` → `{ csv }` (CSV/TSV pegado o subido)
+- `POST /api/admin/enviar-resumen` → envía por correo el resumen actual de confirmaciones y pendientes
+- `POST /api/cron/sincronizar-hoja` → sincronización programada (requiere `CRON_SECRET`)
+
+## Importación y sincronización con Google Sheets
+
+Columnas reconocidas (primera fila con encabezados): `nombre`, `pases` (también acepta `lugares`, `invitados`, `numero de invitados`, etc.), opcionalmente `token` y `activo`.
+
+- Los invitados nuevos reciben un token seguro automático.
+- Los existentes se identifican por `token` o por nombre normalizado (sin acentos/mayúsculas); se actualizan nombre/pases/activo **sin cambiar su enlace ni su confirmación**.
+- Si un invitado ya confirmó más asistentes que los pases nuevos de la hoja, esa fila se reporta como error y no se modifica.
+- No elimina invitados que no estén en la hoja.
+- Soporta CSV con comas, punto y coma o tabuladores (TSV), con campos entre comillas.
+- Para Google Sheets: comparte la hoja como “Cualquiera con el enlace puede ver” y pega el enlace normal en `/admin`; el backend lo convierte automáticamente a export CSV (incluye `gid` si es una pestaña específica).
+
+## Despliegue en Vercel
+
+1. Sube este repo a GitHub y créalo en Vercel (`api/index.ts` + `vercel.json`).
+2. Crea una base en Turso y configura `DATABASE_URL`, `DATABASE_AUTH_TOKEN`, `ADMIN_USER`, `ADMIN_PASSWORD`, `JWT_SECRET`, `NOTIFY_EMAILS`, `FRONTEND_URL` y el proveedor de correo (`RESEND_API_KEY` o SMTP).
+3. Configura `CORS_ORIGINS` con el dominio del frontend si no usas rewrite.
+4. Opcional: configura un Cron de Vercel que llame a `POST /api/cron/sincronizar-hoja` con `Authorization: Bearer <CRON_SECRET>` para mantener la hoja sincronizada automáticamente.
