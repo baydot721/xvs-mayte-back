@@ -36,7 +36,7 @@ Si no hay proveedor de correo configurado (`RESEND_API_KEY` o `SMTP_HOST`), los 
 ## Enlaces de invitado
 
 ```
-https://<tu-frontend>/jardin-de-mariposas?invitacion=<token>
+https://<tu-frontend>/?invitacion=<token>
 ```
 
 - El `token` es único, aleatorio y **no cambia** al editar nombre, pases o estado.
