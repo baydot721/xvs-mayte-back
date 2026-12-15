@@ -50,6 +50,39 @@ export function ensureSchema(): Promise<void> {
           updated_at TEXT NOT NULL
         )
       `);
+      await db.execute(`
+        CREATE TABLE IF NOT EXISTS usuarios (
+          id TEXT PRIMARY KEY,
+          usuario TEXT NOT NULL UNIQUE,
+          nombre TEXT NOT NULL,
+          rol TEXT NOT NULL CHECK (rol IN ('owner', 'familia')),
+          password_hash TEXT NOT NULL,
+          activo INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+      `);
+      await db.execute(`
+        CREATE TABLE IF NOT EXISTS eventos (
+          id TEXT PRIMARY KEY,
+          invitado_id TEXT,
+          invitado_nombre TEXT NOT NULL,
+          tipo TEXT NOT NULL,
+          detalle TEXT,
+          ip TEXT,
+          user_agent TEXT,
+          created_at TEXT NOT NULL
+        )
+      `);
+      await db.execute(
+        `CREATE INDEX IF NOT EXISTS idx_eventos_invitado ON eventos(invitado_id)`,
+      );
+      await db.execute(
+        `CREATE INDEX IF NOT EXISTS idx_eventos_created ON eventos(created_at)`,
+      );
+      await db.execute(
+        `CREATE INDEX IF NOT EXISTS idx_eventos_tipo ON eventos(tipo)`,
+      );
     })().catch((error) => {
       schemaPromise = null;
       throw error;

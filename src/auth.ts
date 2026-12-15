@@ -1,9 +1,25 @@
-import crypto from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
 import jwt from "jsonwebtoken";
+import { getUserById, type Rol } from "./users.js";
 
 export const COOKIE_NAME = "xv_admin";
 const TOKEN_TTL = "7d";
+
+export interface AuthUser {
+  id: string;
+  usuario: string;
+  nombre: string;
+  rol: Rol;
+}
+
+declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
+  namespace Express {
+    interface Request {
+      adminUser?: AuthUser;
+    }
+  }
+}
 
 function getSecret(): string {
   const secret = process.env.JWT_SECRET?.trim();
@@ -16,35 +32,12 @@ function getSecret(): string {
   return secret;
 }
 
-function getAdminUser(): string {
-  return process.env.ADMIN_USER?.trim() || "admin";
-}
-
-function getAdminPassword(): string {
-  const password = process.env.ADMIN_PASSWORD;
-  if (!password) {
-    if (process.env.NODE_ENV === "production") {
-      throw new Error("Falta configurar ADMIN_PASSWORD en producción");
-    }
-    return "admin";
-  }
-  return password;
-}
-
-function safeEqual(a: string, b: string): boolean {
-  const ha = crypto.createHash("sha256").update(a, "utf8").digest();
-  const hb = crypto.createHash("sha256").update(b, "utf8").digest();
-  return crypto.timingSafeEqual(ha, hb);
-}
-
-export function verifyCredentials(usuario: string, password: string): boolean {
-  return safeEqual(usuario, getAdminUser()) && safeEqual(password, getAdminPassword());
-}
-
-export function signAdminToken(): string {
-  return jwt.sign({ sub: "admin", usuario: getAdminUser(), role: "admin" }, getSecret(), {
-    expiresIn: TOKEN_TTL,
-  });
+export function signAuthToken(user: AuthUser): string {
+  return jwt.sign(
+    { sub: user.id, usuario: user.usuario, nombre: user.nombre, rol: user.rol },
+    getSecret(),
+    { expiresIn: TOKEN_TTL },
+  );
 }
 
 export function setAdminCookie(res: Response, token: string): void {
@@ -68,46 +61,85 @@ export function clearAdminCookie(res: Response): void {
   });
 }
 
-export function getAdminUserFromRequest(req: Request): string | null {
+function extractToken(req: Request): string | null {
   const authHeader = req.headers.authorization;
-  let token: string | undefined;
   if (authHeader && authHeader.startsWith("Bearer ")) {
-    token = authHeader.slice("Bearer ".length).trim();
+    const token = authHeader.slice("Bearer ".length).trim();
+    if (token) return token;
   }
-  if (!token) {
-    const cookies = (req as Request & { cookies?: Record<string, string> }).cookies;
-    token = cookies?.[COOKIE_NAME];
-  }
+  const cookies = (req as Request & { cookies?: Record<string, string> }).cookies;
+  return cookies?.[COOKIE_NAME] ?? null;
+}
+
+export async function getAuthUserFromRequest(req: Request): Promise<AuthUser | null> {
+  const token = extractToken(req);
   if (!token) return null;
+  let payload: jwt.JwtPayload | string;
   try {
-    const payload = jwt.verify(token, getSecret());
-    if (typeof payload === "string" || payload.sub !== "admin") return null;
-    return typeof payload.usuario === "string" ? payload.usuario : getAdminUser();
+    payload = jwt.verify(token, getSecret());
   } catch {
     return null;
   }
+  if (typeof payload === "string" || typeof payload.sub !== "string") return null;
+  const user = await getUserById(payload.sub);
+  if (!user || !user.activo) return null;
+  return { id: user.id, usuario: user.usuario, nombre: user.nombre, rol: user.rol };
 }
 
-export function requireAdmin(req: Request, res: Response, next: NextFunction): void {
-  const usuario = getAdminUserFromRequest(req);
-  if (!usuario) {
-    res.status(401).json({ error: "No autorizado. Inicia sesión nuevamente." });
-    return;
+export async function requireAuth(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const user = await getAuthUserFromRequest(req);
+    if (!user) {
+      res.status(401).json({ error: "No autorizado. Inicia sesión nuevamente." });
+      return;
+    }
+    req.adminUser = user;
+    next();
+  } catch (error) {
+    next(error);
   }
-  (req as Request & { adminUser?: string }).adminUser = usuario;
-  next();
+}
+
+export async function requireOwner(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const user = await getAuthUserFromRequest(req);
+    if (!user) {
+      res.status(401).json({ error: "No autorizado. Inicia sesión nuevamente." });
+      return;
+    }
+    if (user.rol !== "owner") {
+      res.status(403).json({ error: "No tienes permiso para realizar esta acción." });
+      return;
+    }
+    req.adminUser = user;
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+export function getClientIp(req: Request): string {
+  return (
+    (req.headers["x-forwarded-for"] as string | undefined)?.split(",")[0]?.trim() ||
+    req.ip ||
+    "desconocida"
+  );
+}
+
+export function getUserAgent(req: Request): string {
+  return String(req.headers["user-agent"] ?? "").slice(0, 300);
 }
 
 // Límite simple en memoria para intentos de login
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
-
-function getClientIp(req: Request): string {
-  return (
-    (req.headers["x-forwarded-for"] as string | undefined)?.split(",")[0]?.trim() ||
-    req.ip ||
-    "unknown"
-  );
-}
 
 export function resetLoginRateLimit(req: Request): void {
   loginAttempts.delete(getClientIp(req));

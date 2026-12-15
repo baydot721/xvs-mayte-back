@@ -6,16 +6,16 @@ import { z } from "zod";
 import "dotenv/config";
 import {
   clearAdminCookie,
-  getAdminUserFromRequest,
+  getAuthUserFromRequest,
+  getClientIp,
+  getUserAgent,
   loginRateLimit,
-  requireAdmin,
+  requireAuth,
+  requireOwner,
   resetLoginRateLimit,
   setAdminCookie,
-  signAdminToken,
-  verifyCredentials,
+  signAuthToken,
 } from "./auth.js";
-import { notifyRsvpChange, notifySummary } from "./email.js";
-import { getSheetConfig, saveSheetUrl, syncFromConfiguredSheet, syncGuestsFromCsv } from "./sheets.js";
 import {
   db,
   ensureSchema,
@@ -23,8 +23,30 @@ import {
   getConfirmationByGuestId,
   getGuestById,
   getGuestByToken,
+  getSetting,
+  setSetting,
   type AdminGuest,
 } from "./db.js";
+import {
+  countActiveOwners,
+  createUser,
+  deleteUser,
+  ensureBootstrapOwner,
+  getUserById,
+  getUserByUsuario,
+  listUsers,
+  toSafeUser,
+  updateUser,
+  verifyPassword,
+} from "./users.js";
+import { getActivity, recordEvent, type EventType } from "./events.js";
+import { notifyRsvpChange, notifySummary } from "./email.js";
+import {
+  getSheetConfig,
+  saveSheetUrl,
+  syncFromConfiguredSheet,
+  syncGuestsFromCsv,
+} from "./sheets.js";
 
 export const app = express();
 
@@ -62,16 +84,24 @@ app.use((req, res, next) => {
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("Cache-Control", "no-store");
   if (req.path.startsWith("/api")) {
-    // API siempre sin caché
     res.setHeader("Pragma", "no-cache");
   }
   next();
 });
 
-// Asegura el esquema en cada arranque (en Vercel también se llama desde api/index)
+let initPromise: Promise<void> | null = null;
 app.use(async (_req, _res, next) => {
   try {
-    await ensureSchema();
+    if (!initPromise) {
+      initPromise = (async () => {
+        await ensureSchema();
+        await ensureBootstrapOwner();
+      })().catch((error) => {
+        initPromise = null;
+        throw error;
+      });
+    }
+    await initPromise;
     next();
   } catch (error) {
     next(error);
@@ -127,6 +157,43 @@ const rsvpSchema = z.object({
     .transform((v) => (v ? v : null)),
 });
 
+const guestEventSchema = z.object({
+  tipo: z.enum(["apertura", "clic_mapa", "compartir"]),
+  detalle: z
+    .string()
+    .trim()
+    .max(120, "El detalle es demasiado largo")
+    .optional()
+    .transform((v) => (v ? v : null)),
+});
+
+const baseUrlSchema = z.object({
+  baseUrl: z.string().trim().max(300).default(""),
+});
+
+const createUserSchema = z.object({
+  usuario: z
+    .string()
+    .trim()
+    .min(3, "El usuario debe tener al menos 3 caracteres")
+    .max(40, "El usuario es demasiado largo")
+    .regex(/^[a-zA-Z0-9._-]+$/, "El usuario solo puede tener letras, números, punto, guion y guion bajo"),
+  nombre: z.string().trim().min(1, "El nombre es obligatorio").max(80, "Nombre demasiado largo"),
+  rol: z.enum(["owner", "familia"]),
+  password: z.string().min(6, "La contraseña debe tener al menos 6 caracteres").max(100),
+});
+
+const updateUserSchema = z
+  .object({
+    nombre: z.string().trim().min(1).max(80).optional(),
+    rol: z.enum(["owner", "familia"]).optional(),
+    activo: z.boolean().optional(),
+    password: z.string().min(6, "La contraseña debe tener al menos 6 caracteres").max(100).optional(),
+  })
+  .refine((data) => Object.keys(data).length > 0, {
+    message: "No hay cambios para guardar",
+  });
+
 async function generateUniqueToken(): Promise<string> {
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const token = crypto.randomBytes(12).toString("base64url");
@@ -160,31 +227,45 @@ function handleZodError(res: Response, error: z.ZodError): void {
   });
 }
 
+async function effectiveBaseUrl(): Promise<string> {
+  return (await getSetting("base_url")) ?? "";
+}
+
 // ---------- Salud ----------
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true, servicio: "xv-mayte-backend" });
 });
 
-// ---------- Autenticación admin ----------
-app.post("/api/auth/login", loginRateLimit, (req, res) => {
-  const parsed = loginSchema.safeParse(req.body);
-  if (!parsed.success) {
-    handleZodError(res, parsed.error);
-    return;
-  }
-  const { usuario, password } = parsed.data;
+// ---------- Autenticación ----------
+app.post("/api/auth/login", loginRateLimit, async (req, res, next) => {
   try {
-    if (!verifyCredentials(usuario, password)) {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      handleZodError(res, parsed.error);
+      return;
+    }
+    const { usuario, password } = parsed.data;
+    const user = await getUserByUsuario(usuario);
+    if (!user || !user.activo || !verifyPassword(password, user.password_hash)) {
       res.status(401).json({ error: "Usuario o contraseña incorrectos" });
       return;
     }
     resetLoginRateLimit(req);
-    const token = signAdminToken();
+    const token = signAuthToken({
+      id: user.id,
+      usuario: user.usuario,
+      nombre: user.nombre,
+      rol: user.rol,
+    });
     setAdminCookie(res, token);
-    res.json({ ok: true, usuario });
+    res.json({
+      ok: true,
+      usuario: user.usuario,
+      nombre: user.nombre,
+      rol: user.rol,
+    });
   } catch (error) {
-    console.error("login error", error);
-    res.status(500).json({ error: "Error de configuración del servidor" });
+    next(error);
   }
 });
 
@@ -193,13 +274,17 @@ app.post("/api/auth/logout", (_req, res) => {
   res.json({ ok: true });
 });
 
-app.get("/api/auth/me", (req, res) => {
-  const usuario = getAdminUserFromRequest(req);
-  if (!usuario) {
-    res.status(401).json({ error: "No autorizado" });
-    return;
+app.get("/api/auth/me", async (req, res, next) => {
+  try {
+    const user = await getAuthUserFromRequest(req);
+    if (!user) {
+      res.status(401).json({ error: "No autorizado" });
+      return;
+    }
+    res.json({ usuario: user.usuario, nombre: user.nombre, rol: user.rol });
+  } catch (error) {
+    next(error);
   }
-  res.json({ usuario });
 });
 
 // ---------- API pública (invitado) ----------
@@ -216,6 +301,17 @@ app.get("/api/invitados/:token", async (req, res, next) => {
       return;
     }
     const confirmation = await getConfirmationByGuestId(guest.id);
+    try {
+      await recordEvent({
+        invitadoId: guest.id,
+        invitadoNombre: guest.nombre,
+        tipo: "vista",
+        ip: getClientIp(req),
+        userAgent: getUserAgent(req),
+      });
+    } catch (eventError) {
+      console.error("No se pudo registrar la vista:", eventError);
+    }
     res.json({
       nombre: guest.nombre,
       pases: guest.pases,
@@ -227,6 +323,37 @@ app.get("/api/invitados/:token", async (req, res, next) => {
           }
         : null,
     });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/invitados/:token/eventos", async (req, res, next) => {
+  try {
+    const token = String(req.params.token ?? "").trim();
+    if (!token || token.length > 100) {
+      res.status(404).json({ error: "Invitación no encontrada" });
+      return;
+    }
+    const parsed = guestEventSchema.safeParse(req.body);
+    if (!parsed.success) {
+      handleZodError(res, parsed.error);
+      return;
+    }
+    const guest = await getGuestByToken(token);
+    if (!guest || guest.activo !== 1) {
+      res.status(404).json({ error: "Invitación no encontrada o inactiva" });
+      return;
+    }
+    const result = await recordEvent({
+      invitadoId: guest.id,
+      invitadoNombre: guest.nombre,
+      tipo: parsed.data.tipo as EventType,
+      detalle: parsed.data.detalle,
+      ip: getClientIp(req),
+      userAgent: getUserAgent(req),
+    });
+    res.json({ ok: true, ...result });
   } catch (error) {
     next(error);
   }
@@ -266,7 +393,27 @@ app.post("/api/confirmaciones", async (req, res, next) => {
       });
     }
 
-    // Aviso por correo (no bloquea ni rompe la confirmación si falla)
+    try {
+      const tipo: EventType = existing
+        ? asistentes === 0
+          ? "rsvp_no_asistira"
+          : "rsvp_actualizado"
+        : asistentes === 0
+          ? "rsvp_no_asistira"
+          : "rsvp";
+      await recordEvent({
+        invitadoId: guest.id,
+        invitadoNombre: guest.nombre,
+        tipo,
+        detalle: `${asistentes} ${asistentes === 1 ? "asistente" : "asistentes"}`,
+        ip: getClientIp(req),
+        userAgent: getUserAgent(req),
+        forceNoDedupe: true,
+      });
+    } catch (eventError) {
+      console.error("No se pudo registrar el evento RSVP:", eventError);
+    }
+
     try {
       await notifyRsvpChange({
         nombre: guest.nombre,
@@ -290,8 +437,45 @@ app.post("/api/confirmaciones", async (req, res, next) => {
   }
 });
 
-// ---------- Administración (protegido) ----------
-app.get("/api/admin/invitados", requireAdmin, async (req, res, next) => {
+// ---------- Enlace base ----------
+app.get("/api/admin/link-base", requireAuth, async (_req, res, next) => {
+  try {
+    res.json({ baseUrl: await effectiveBaseUrl() });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.put("/api/admin/link-base", requireOwner, async (req, res, next) => {
+  try {
+    const parsed = baseUrlSchema.safeParse(req.body);
+    if (!parsed.success) {
+      handleZodError(res, parsed.error);
+      return;
+    }
+    let baseUrl = parsed.data.baseUrl.trim().replace(/\/+$/, "");
+    if (baseUrl) {
+      let url: URL;
+      try {
+        url = new URL(baseUrl);
+      } catch {
+        res.status(400).json({ error: "La URL base no es válida" });
+        return;
+      }
+      if (url.protocol !== "https:" && url.protocol !== "http:") {
+        res.status(400).json({ error: "La URL base debe iniciar con http:// o https://" });
+        return;
+      }
+    }
+    await setSetting("base_url", baseUrl);
+    res.json({ ok: true, baseUrl });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ---------- Administración de invitados (owner y familia) ----------
+app.get("/api/admin/invitados", requireAuth, async (req, res, next) => {
   try {
     const buscar = String(req.query.buscar ?? "").trim().toLowerCase();
     const estado = String(req.query.estado ?? "").trim();
@@ -327,7 +511,7 @@ app.get("/api/admin/invitados", requireAdmin, async (req, res, next) => {
   }
 });
 
-app.post("/api/admin/invitados", requireAdmin, async (req, res, next) => {
+app.post("/api/admin/invitados", requireAuth, async (req, res, next) => {
   try {
     const parsed = createGuestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -349,7 +533,7 @@ app.post("/api/admin/invitados", requireAdmin, async (req, res, next) => {
   }
 });
 
-app.patch("/api/admin/invitados/:id", requireAdmin, async (req, res, next) => {
+app.patch("/api/admin/invitados/:id", requireAuth, async (req, res, next) => {
   try {
     const id = String(req.params.id ?? "");
     const existing = await getGuestById(id);
@@ -376,7 +560,6 @@ app.patch("/api/admin/invitados/:id", requireAdmin, async (req, res, next) => {
     const pases = data.pases ?? existing.pases;
     const activo = data.activo === undefined ? existing.activo : data.activo ? 1 : 0;
     const now = new Date().toISOString();
-    // El token nunca cambia al editar nombre, pases o activo
     await db.execute({
       sql: "UPDATE invitados SET nombre = ?, pases = ?, activo = ?, updated_at = ? WHERE id = ?",
       args: [nombre, pases, activo, now, id],
@@ -388,7 +571,7 @@ app.patch("/api/admin/invitados/:id", requireAdmin, async (req, res, next) => {
   }
 });
 
-app.post("/api/admin/invitados/:id/regenerar-token", requireAdmin, async (req, res, next) => {
+app.post("/api/admin/invitados/:id/regenerar-token", requireOwner, async (req, res, next) => {
   try {
     const id = String(req.params.id ?? "");
     const existing = await getGuestById(id);
@@ -409,7 +592,7 @@ app.post("/api/admin/invitados/:id/regenerar-token", requireAdmin, async (req, r
   }
 });
 
-app.delete("/api/admin/invitados/:id", requireAdmin, async (req, res, next) => {
+app.delete("/api/admin/invitados/:id", requireAuth, async (req, res, next) => {
   try {
     const id = String(req.params.id ?? "");
     const existing = await getGuestById(id);
@@ -417,136 +600,19 @@ app.delete("/api/admin/invitados/:id", requireAdmin, async (req, res, next) => {
       res.status(404).json({ error: "Invitado no encontrado" });
       return;
     }
-    await db.execute({
-      sql: "DELETE FROM confirmaciones WHERE invitado_id = ?",
-      args: [id],
-    });
-    await db.execute({
-      sql: "DELETE FROM invitados WHERE id = ?",
-      args: [id],
-    });
+    await db.execute({ sql: "DELETE FROM confirmaciones WHERE invitado_id = ?", args: [id] });
+    await db.execute({ sql: "DELETE FROM invitados WHERE id = ?", args: [id] });
     res.json({ ok: true });
   } catch (error) {
     next(error);
   }
 });
 
-app.post("/api/admin/enviar-resumen", requireAdmin, async (_req, res, next) => {
-  try {
-    const result = await notifySummary();
-    res.json({
-      ok: true,
-      enviado: !result.skipped,
-      proveedor: result.provider,
-      mensaje: result.skipped
-        ? "No hay proveedor de correo configurado; el resumen se escribió en la consola del servidor."
-        : "Resumen enviado por correo.",
-    });
-  } catch (error) {
-    console.error("Error enviando resumen:", error);
-    next(error);
-  }
-});
-
-// ---------- Importación masiva y sincronización con Google Sheets / CSV ----------
-const sheetUrlSchema = z.object({
-  url: z.string().max(2000).default(""),
-});
-
-const importCsvSchema = z.object({
-  csv: z.string().min(1, "El contenido está vacío").max(1_500_000, "El contenido es demasiado grande"),
-});
-
-app.get("/api/admin/hoja", requireAdmin, async (_req, res, next) => {
-  try {
-    const config = await getSheetConfig();
-    res.json(config);
-  } catch (error) {
-    next(error);
-  }
-});
-
-app.put("/api/admin/hoja", requireAdmin, async (req, res, next) => {
-  try {
-    const parsed = sheetUrlSchema.safeParse(req.body);
-    if (!parsed.success) {
-      handleZodError(res, parsed.error);
-      return;
-    }
-    try {
-      const config = await saveSheetUrl(parsed.data.url);
-      res.json({ ok: true, ...config });
-    } catch (error) {
-      res.status(400).json({
-        error: error instanceof Error ? error.message : "URL inválida",
-      });
-    }
-  } catch (error) {
-    next(error);
-  }
-});
-
-app.post("/api/admin/hoja/sincronizar", requireAdmin, async (_req, res, next) => {
-  try {
-    const resultado = await syncFromConfiguredSheet();
-    res.json({ ok: true, resultado });
-  } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "No se pudo sincronizar la hoja";
-    const status = /configura|URL|hoja|pública|HTTP|timeout|vacío|filas/i.test(message)
-      ? 400
-      : 500;
-    res.status(status).json({ error: message });
-  }
-});
-
-app.post("/api/admin/importar", requireAdmin, async (req, res, next) => {
-  try {
-    const parsed = importCsvSchema.safeParse(req.body);
-    if (!parsed.success) {
-      handleZodError(res, parsed.error);
-      return;
-    }
-    const resultado = await syncGuestsFromCsv(parsed.data.csv, "Importación CSV / Excel");
-    res.json({ ok: true, resultado });
-  } catch (error) {
-    const message =
-      error instanceof Error ? error.message : "No se pudo importar el archivo";
-    res.status(400).json({ error: message });
-  }
-});
-
-// Endpoint opcional para Vercel Cron u otro programador
-app.post("/api/cron/sincronizar-hoja", async (req, res, next) => {
-  try {
-    const secret = process.env.CRON_SECRET?.trim();
-    const auth = req.headers.authorization || "";
-    const provided =
-      (auth.startsWith("Bearer ") ? auth.slice(7).trim() : "") ||
-      String(req.query.secret ?? "").trim();
-    if (!secret || provided !== secret) {
-      res.status(401).json({ error: "No autorizado" });
-      return;
-    }
-    const resultado = await syncFromConfiguredSheet();
-    res.json({ ok: true, resultado });
-  } catch (error) {
-    next(error);
-  }
-});
-
-app.get("/api/admin/export.csv", requireAdmin, async (_req, res, next) => {
+// ---------- Solo owner: exportación, importación, correo, actividad, usuarios ----------
+app.get("/api/admin/export.csv", requireOwner, async (_req, res, next) => {
   try {
     const all = await getAllGuestsForAdmin();
-    const header = [
-      "nombre",
-      "pases",
-      "estado",
-      "asistentes",
-      "mensaje",
-      "confirmado_en",
-      "token",
-    ];
+    const header = ["nombre", "pases", "estado", "asistentes", "mensaje", "confirmado_en", "token"];
     const lines = [header.join(",")];
     for (const g of all) {
       lines.push(
@@ -569,11 +635,204 @@ app.get("/api/admin/export.csv", requireAdmin, async (_req, res, next) => {
     }
     const csv = `\uFEFF${lines.join("\r\n")}\r\n`;
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
-    res.setHeader(
-      "Content-Disposition",
-      'attachment; filename="invitados-mayte-xv.csv"',
-    );
+    res.setHeader("Content-Disposition", 'attachment; filename="invitados-mayte-xv.csv"');
     res.send(csv);
+  } catch (error) {
+    next(error);
+  }
+});
+
+const sheetUrlSchema = z.object({
+  url: z.string().max(2000).default(""),
+});
+
+const importCsvSchema = z.object({
+  csv: z.string().min(1, "El contenido está vacío").max(1_500_000, "El contenido es demasiado grande"),
+});
+
+app.get("/api/admin/hoja", requireOwner, async (_req, res, next) => {
+  try {
+    res.json(await getSheetConfig());
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.put("/api/admin/hoja", requireOwner, async (req, res, next) => {
+  try {
+    const parsed = sheetUrlSchema.safeParse(req.body);
+    if (!parsed.success) {
+      handleZodError(res, parsed.error);
+      return;
+    }
+    try {
+      const config = await saveSheetUrl(parsed.data.url);
+      res.json({ ok: true, ...config });
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : "URL inválida" });
+    }
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/admin/hoja/sincronizar", requireOwner, async (_req, res, next) => {
+  try {
+    const resultado = await syncFromConfiguredSheet();
+    res.json({ ok: true, resultado });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "No se pudo sincronizar la hoja";
+    const status = /configura|URL|hoja|pública|HTTP|timeout|vacío|filas/i.test(message) ? 400 : 500;
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post("/api/admin/importar", requireOwner, async (req, res, next) => {
+  try {
+    const parsed = importCsvSchema.safeParse(req.body);
+    if (!parsed.success) {
+      handleZodError(res, parsed.error);
+      return;
+    }
+    const resultado = await syncGuestsFromCsv(parsed.data.csv, "Importación CSV / Excel");
+    res.json({ ok: true, resultado });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "No se pudo importar el archivo";
+    res.status(400).json({ error: message });
+  }
+});
+
+app.post("/api/admin/enviar-resumen", requireOwner, async (_req, res, next) => {
+  try {
+    const result = await notifySummary();
+    res.json({
+      ok: true,
+      enviado: !result.skipped,
+      proveedor: result.provider,
+      mensaje: result.skipped
+        ? "No hay proveedor de correo configurado; el resumen se escribió en la consola del servidor."
+        : "Resumen enviado por correo.",
+    });
+  } catch (error) {
+    console.error("Error enviando resumen:", error);
+    next(error);
+  }
+});
+
+app.post("/api/cron/sincronizar-hoja", async (req, res, next) => {
+  try {
+    const secret = process.env.CRON_SECRET?.trim();
+    const auth = req.headers.authorization || "";
+    const provided =
+      (auth.startsWith("Bearer ") ? auth.slice(7).trim() : "") ||
+      String(req.query.secret ?? "").trim();
+    if (!secret || provided !== secret) {
+      res.status(401).json({ error: "No autorizado" });
+      return;
+    }
+    const resultado = await syncFromConfiguredSheet();
+    res.json({ ok: true, resultado });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ---------- Actividad / bitácora (solo owner) ----------
+app.get("/api/admin/actividad", requireOwner, async (req, res, next) => {
+  try {
+    const invitadoId = String(req.query.invitadoId ?? "").trim() || undefined;
+    const tipo = String(req.query.tipo ?? "").trim() || undefined;
+    const buscar = String(req.query.buscar ?? "").trim() || undefined;
+    const desde = String(req.query.desde ?? "").trim() || undefined;
+    const hasta = String(req.query.hasta ?? "").trim() || undefined;
+    const limiteRaw = Number.parseInt(String(req.query.limite ?? "300"), 10);
+    const limite = Number.isFinite(limiteRaw) ? limiteRaw : 300;
+    const data = await getActivity({ invitadoId, tipo, buscar, desde, hasta, limite });
+    res.json(data);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ---------- Usuarios y roles (solo owner) ----------
+app.get("/api/admin/usuarios", requireOwner, async (_req, res, next) => {
+  try {
+    res.json({ usuarios: await listUsers() });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/admin/usuarios", requireOwner, async (req, res, next) => {
+  try {
+    const parsed = createUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      handleZodError(res, parsed.error);
+      return;
+    }
+    const existing = await getUserByUsuario(parsed.data.usuario);
+    if (existing) {
+      res.status(409).json({ error: "Ese nombre de usuario ya existe" });
+      return;
+    }
+    const user = await createUser(parsed.data);
+    res.status(201).json({ ok: true, usuario: user });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.patch("/api/admin/usuarios/:id", requireOwner, async (req, res, next) => {
+  try {
+    const id = String(req.params.id ?? "");
+    const existing = await getUserById(id);
+    if (!existing) {
+      res.status(404).json({ error: "Usuario no encontrado" });
+      return;
+    }
+    const parsed = updateUserSchema.safeParse(req.body);
+    if (!parsed.success) {
+      handleZodError(res, parsed.error);
+      return;
+    }
+    const data = parsed.data;
+    const willBeOwner = (data.rol ?? existing.rol) === "owner";
+    const willBeActive = data.activo === undefined ? existing.activo : data.activo;
+    if (existing.rol === "owner" && existing.activo && (!willBeOwner || !willBeActive)) {
+      const owners = await countActiveOwners();
+      if (owners <= 1) {
+        res.status(400).json({ error: "Debe quedar al menos un usuario owner activo." });
+        return;
+      }
+    }
+    const updated = await updateUser(id, data);
+    res.json({ ok: true, usuario: updated ? toSafeUser(updated as never) : null });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.delete("/api/admin/usuarios/:id", requireOwner, async (req, res, next) => {
+  try {
+    const id = String(req.params.id ?? "");
+    const existing = await getUserById(id);
+    if (!existing) {
+      res.status(404).json({ error: "Usuario no encontrado" });
+      return;
+    }
+    if (req.adminUser?.id === id) {
+      res.status(400).json({ error: "No puedes eliminar tu propio usuario." });
+      return;
+    }
+    if (existing.rol === "owner") {
+      const owners = await countActiveOwners();
+      if (owners <= 1) {
+        res.status(400).json({ error: "Debe quedar al menos un usuario owner activo." });
+        return;
+      }
+    }
+    await deleteUser(id);
+    res.json({ ok: true });
   } catch (error) {
     next(error);
   }

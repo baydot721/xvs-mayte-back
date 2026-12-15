@@ -20,7 +20,7 @@ En local usa `DATABASE_URL=file:./data/invitados.db`; la base y las tablas se cr
 | `PORT` | Puerto local (3001) |
 | `DATABASE_URL` | `file:./data/invitados.db` o `libsql://<db>.turso.io` |
 | `DATABASE_AUTH_TOKEN` | Token de Turso en producción |
-| `ADMIN_USER` / `ADMIN_PASSWORD` | Credenciales del panel `/admin` (cámbialas en producción) |
+| `ADMIN_USER` / `ADMIN_PASSWORD` | Credenciales del **primer usuario owner** que se crea al arrancar si aún no hay usuarios (cámbialas en producción) |
 | `JWT_SECRET` | Secreto largo y aleatorio para firmar la sesión |
 | `CORS_ORIGINS` | Dominios del frontend separados por coma (si no usas rewrite) |
 | `NOTIFY_EMAILS` | Correos que reciben avisos de confirmación (separados por coma) |
@@ -49,19 +49,44 @@ https://<tu-frontend>/jardin-de-mariposas?invitacion=<token>
 - `GET /api/invitados/:token` → `{ nombre, pases, confirmacion }`
 - `POST /api/confirmaciones` → `{ token, asistentes, mensaje? }` (upsert; `0 ≤ asistentes ≤ pases`; envía correo de aviso)
 
+- `POST /api/invitados/:token/eventos` → `{ tipo: "apertura" | "clic_mapa" | "compartir", detalle? }` (registra acciones para la bitácora; `vista` se registra automáticamente en `GET /api/invitados/:token`)
+
+### Roles
+
+- **`owner`** (administrador): acceso total.
+- **`familia`** (cliente no técnico): ver invitados/estadísticas, agregar/editar/eliminar invitados y compartir enlaces.
+
 ### Admin (cookie `xv_admin` o `Authorization: Bearer <jwt>`)
+**Disponibles para `owner` y `familia`:**
 - `POST /api/auth/login` / `POST /api/auth/logout` / `GET /api/auth/me`
 - `GET /api/admin/invitados?buscar=&estado=` → lista + estadísticas
 - `POST /api/admin/invitados` → `{ nombre, pases }`
 - `PATCH /api/admin/invitados/:id` → `{ nombre?, pases?, activo? }` (token fijo)
-- `POST /api/admin/invitados/:id/regenerar-token`
 - `DELETE /api/admin/invitados/:id`
+- `GET /api/admin/link-base` → `{ baseUrl }` configurado
+
+**Solo `owner`:**
+- `PUT /api/admin/link-base` → `{ baseUrl }` (dominio base de los enlaces personalizados)
+- `POST /api/admin/invitados/:id/regenerar-token`
 - `GET /api/admin/export.csv`
 - `GET /api/admin/hoja` / `PUT /api/admin/hoja` → configurar URL pública de la hoja
 - `POST /api/admin/hoja/sincronizar` → importar/actualizar invitados desde Google Sheets/CSV público
 - `POST /api/admin/importar` → `{ csv }` (CSV/TSV pegado o subido)
 - `POST /api/admin/enviar-resumen` → envía por correo el resumen actual de confirmaciones y pendientes
+- `GET /api/admin/actividad?invitadoId=&tipo=&buscar=&limite=` → bitácora de eventos y resumen por invitado
+- `GET/POST/PATCH/DELETE /api/admin/usuarios` → gestión de usuarios y roles
 - `POST /api/cron/sincronizar-hoja` → sincronización programada (requiere `CRON_SECRET`)
+
+## Bitácora / actividad
+
+Cada evento guarda invitado, tipo, detalle, IP, user-agent y fecha:
+- `vista`: al cargar el enlace personalizado (deduplicada 5 min por invitado + IP + navegador).
+- `apertura`: al pulsar “Abrir invitación” (deduplicada 5 min).
+- `clic_mapa`: al abrir Google Maps desde la imagen o el botón (Misa / Recepción).
+- `rsvp`, `rsvp_actualizado`, `rsvp_no_asistira`: cada respuesta o cambio del invitado.
+- `compartir`: reservado para acciones de compartir.
+
+Los eventos no se borran al eliminar un invitado (se conserva el nombre snapshot). Visibles solo para `owner` en `/admin/actividad` y en el detalle de cada invitado.
 
 ## Importación y sincronización con Google Sheets
 
