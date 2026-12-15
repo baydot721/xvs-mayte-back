@@ -102,7 +102,7 @@ Columnas reconocidas (primera fila con encabezados): `nombre`, `pases` (también
 
 ## Despliegue en Vercel
 
-1. Sube este repo a GitHub y créalo en Vercel (`api/index.ts` + `vercel.json`).
+1. Sube este repo a GitHub y créalo en Vercel. Se usa el soporte nativo de **Express en Vercel** (`src/app.ts` hace `export default app` y `vercel.json` fija `"framework": "express"`); no se necesita carpeta `api/` ni rewrites.
 2. Crea una base en Turso y configura `DATABASE_URL`, `DATABASE_AUTH_TOKEN`, `ADMIN_USER`, `ADMIN_PASSWORD`, `JWT_SECRET`, `NOTIFY_EMAILS`, `FRONTEND_URL` y el proveedor de correo (`RESEND_API_KEY` o SMTP).
 3. Configura `CORS_ORIGINS` con el dominio del frontend si no usas rewrite.
 4. Opcional: configura un Cron de Vercel que llame a `POST /api/cron/sincronizar-hoja` con `Authorization: Bearer <CRON_SECRET>` para mantener la hoja sincronizada automáticamente.

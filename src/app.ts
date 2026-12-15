@@ -981,7 +981,7 @@ app.delete("/api/admin/usuarios/:id", requireOwner, async (req, res, next) => {
 });
 
 // ---------- 404 y manejo de errores ----------
-app.use("/api", (_req, res) => {
+app.use((_req, res) => {
   res.status(404).json({ error: "Ruta no encontrada" });
 });
 
@@ -999,3 +999,7 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   console.error("API error:", error);
   res.status(500).json({ error: "Error interno del servidor" });
 });
+
+// Vercel (framework Express) requiere un default export que sea la app Express.
+// El servidor local (src/server.ts) sigue usando el export nombrado `app`.
+export default app;
