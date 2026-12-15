@@ -23,9 +23,10 @@ En local usa `DATABASE_URL=file:./data/invitados.db`; la base y las tablas se cr
 | `ADMIN_USER` / `ADMIN_PASSWORD` | Credenciales del **primer usuario owner** que se crea al arrancar si aún no hay usuarios (cámbialas en producción) |
 | `JWT_SECRET` | Secreto largo y aleatorio para firmar la sesión |
 | `CORS_ORIGINS` | Dominios del frontend separados por coma (si no usas rewrite) |
-| `NOTIFY_EMAILS` | Correos que reciben avisos de confirmación (separados por coma) |
+| `NOTIFY_EMAILS` | Buzón o buzones que **reciben** los avisos de confirmación (separados por coma) |
 | `FRONTEND_URL` | URL del frontend para el botón “Ver panel” en los correos |
-| `RESEND_API_KEY` / `MAIL_FROM` | Envío por Resend (recomendado en Vercel) |
+| `RESEND_API_KEY` | Envío por Resend (recomendado en Vercel) |
+| `MAIL_FROM` | Buzón del que **salen** los correos (remitente; en Resend debe estar verificado; en SMTP suele ser el mismo que `SMTP_USER`) |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS` | Alternativa SMTP con nodemailer |
 | `INVITADOS_SHEET_URL` | Opcional: URL pública inicial de Google Sheets/CSV (también se configura desde `/admin`) |
 | `CRON_SECRET` | Opcional: protege `POST /api/cron/sincronizar-hoja` para sincronización programada |

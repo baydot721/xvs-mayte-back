@@ -41,7 +41,11 @@ function getAdminUrl(): string | null {
 }
 
 function getFromAddress(): string {
-  return process.env.MAIL_FROM?.trim() || "XV Mayte <onboarding@resend.dev>";
+  const configured = process.env.MAIL_FROM?.trim();
+  if (configured) return configured;
+  const smtpUser = process.env.SMTP_USER?.trim();
+  if (smtpUser) return `XV Mayte <${smtpUser}>`;
+  return "XV Mayte <onboarding@resend.dev>";
 }
 
 async function sendMail(input: { subject: string; html: string; text: string }): Promise<{
